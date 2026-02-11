@@ -1,0 +1,14 @@
+[build]
+builder = "NIXPACKS"
+watchPatterns = ["01_discord_manager/**"]
+
+[build.nixpacksPlan.phases.setup]
+nixPkgs = ["python312"]
+
+[build.nixpacksPlan.phases.install]
+cmds = ["cd 01_discord_manager && pip install -r requirements.txt"]
+
+[deploy]
+startCommand = "cd 01_discord_manager && uvicorn main:app --host 0.0.0.0 --port $PORT"
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
