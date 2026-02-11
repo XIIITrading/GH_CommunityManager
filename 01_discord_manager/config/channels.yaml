@@ -1,0 +1,28 @@
+channels:
+  trading_room:
+    webhook_url: "${DISCORD_WEBHOOK_TRADING_ROOM}"
+    description: "Live trading session channel"
+
+  announcements:
+    webhook_url: "${DISCORD_WEBHOOK_ANNOUNCEMENTS}"
+    description: "Community announcements"
+
+  welcome:
+    webhook_url: "${DISCORD_WEBHOOK_WELCOME}"
+    description: "New member welcomes"
+
+  general:
+    webhook_url: "${DISCORD_WEBHOOK_GENERAL}"
+    description: "General discussion"
+
+  team_alerts:
+    webhook_url: "${DISCORD_WEBHOOK_TEAM_ALERTS}"
+    description: "Private team notifications"
+
+  education:
+    webhook_url: "${DISCORD_WEBHOOK_EDUCATION}"
+    description: "Educational content drops"
+
+  coaching_calendar:
+    webhook_url: "${DISCORD_WEBHOOK_COACHING_CALENDAR}"
+    description: "Coaching call schedule and reminders"

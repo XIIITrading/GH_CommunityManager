@@ -1,0 +1,20 @@
+# Application settings
+app:
+  name: "GH Community Manager"
+  version: "1.0.0"
+  timezone: "US/Eastern"
+
+# Feature flags
+features:
+  trading_room_reminders: true
+  weekly_announcements: true
+  content_drops: false
+  whop_webhooks: false
+  tier_sync: false
+
+# Notion integration
+notion:
+  enabled: true
+  poll_schedules_interval: 300   # seconds (5 minutes)
+  poll_queue_interval: 60        # seconds (1 minute)
+  recovery_interval: 600         # seconds (10 minutes)

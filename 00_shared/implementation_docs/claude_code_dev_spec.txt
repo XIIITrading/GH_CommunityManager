@@ -1,0 +1,966 @@
+================================================================================
+         GH_COMMUNITY_MANAGER — CLAUDE CODE DEVELOPMENT SPECIFICATION
+                    Growth Hub Trading Education
+                    Version 1.0 | February 2026
+================================================================================
+
+# PROJECT OVERVIEW
+
+## What This Is
+An always-on Python service that automates Growth Hub's Discord community
+management and integrates with Whop's subscription platform. It handles
+scheduled content delivery, real-time webhook processing, and tier-gated
+automation — all posting through Discord webhooks configured to display
+as Cody Silva or Megan Marlow (not a bot).
+
+## Repository
+- **Repo:** https://github.com/XIIITrading/GH_CommunityManager.git
+- **Branch:** main
+- **Local Dev Path:** C:\GrowthHub\community_manager
+- **Deployment:** Railway.app (auto-deploy on git push)
+
+## Key Design Principles
+1. **Separation from Epoch** — This is Growth Hub infrastructure, completely
+   independent from XIII Trading's Epoch system. No shared dependencies.
+2. **Incremental buildout** — Each module works standalone. Build and test
+   one automation at a time.
+3. **Config-driven** — Schedules, messages, channel mappings, and tier
+   definitions live in YAML config files, not hardcoded.
+4. **Persona-based posting** — Discord webhooks impersonate real people
+   (name + avatar URL). No "BOT" tags.
+5. **Single process** — FastAPI server (webhook listener) + APScheduler
+   (timed jobs) run in one process on Railway.
+
+================================================================================
+
+# ARCHITECTURE
+
+## System Diagram
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                    Railway.app (single service)                       │
+│                                                                      │
+│  main.py ─────────────────────────────────────────────────────────┐  │
+│  │                                                                │  │
+│  ├── FastAPI Server (PORT from env, default 8080)                 │  │
+│  │   ├── GET  /health              → healthcheck                  │  │
+│  │   ├── POST /webhooks/whop       → Whop event handler           │  │
+│  │   │   ├── membership.went_valid   → onboarding.py              │  │
+│  │   │   ├── membership.went_invalid → churn_alerts.py            │  │
+│  │   │   ├── payment.completed       → (log/notify)               │  │
+│  │   │   └── membership.updated      → tier_sync.py               │  │
+│  │   └── POST /webhooks/manual     → manual trigger (auth'd)      │  │
+│  │                                                                │  │
+│  └── APScheduler (BackgroundScheduler, timezone: US/Eastern)      │  │
+│      ├── Trading Room reminders (M-F, per schedule config)        │  │
+│      ├── Video uploads (scheduled drops)                          │  │
+│      ├── Community announcements                                  │  │
+│      ├── Content drip sequences (per-member timers)               │  │
+│      └── Weekly metrics digest                                    │  │
+│                                                                   │  │
+│  All outbound ──→ Discord Webhooks (persona name + avatar)        │  │
+└───────────────────────────────────────────────────────────────────────┘
+
+External Services:
+  ← Whop API (REST, outbound calls for member data)
+  ← Whop Webhooks (inbound events to /webhooks/whop)
+  → Discord Webhooks (outbound posts to channels)
+  → Discord Bot API (optional: role assignment only)
+```
+
+## Directory Structure
+
+```
+GH_CommunityManager/
+│
+├── README.md                      # Project overview + setup instructions
+├── CLAUDE_CODE_DEV_SPEC.md        # THIS FILE — development reference
+├── requirements.txt               # Python dependencies
+├── Procfile                       # Railway process command
+├── railway.toml                   # Railway config (optional)
+├── .env.example                   # Template for environment variables
+├── .gitignore
+│
+├── config/
+│   ├── settings.yaml              # API endpoints, feature flags
+│   ├── schedules.yaml             # All timed jobs (cron expressions)
+│   ├── tiers.yaml                 # Whop plan → Discord role mapping
+│   ├── channels.yaml              # Discord channel IDs + webhook URLs
+│   └── personas.yaml              # Display names + avatar URLs for webhooks
+│
+├── core/
+│   ├── __init__.py
+│   ├── discord_poster.py          # Discord webhook posting engine
+│   ├── whop_client.py             # Whop API wrapper (REST client)
+│   ├── scheduler.py               # APScheduler setup + job management
+│   └── config_loader.py           # YAML config reader with env var support
+│
+├── webhooks/
+│   ├── __init__.py
+│   ├── router.py                  # FastAPI router for /webhooks/*
+│   ├── whop_handler.py            # Whop event dispatcher
+│   └── auth.py                    # Webhook signature verification
+│
+├── automations/
+│   ├── __init__.py
+│   ├── onboarding.py              # New member welcome flow
+│   ├── reminders.py               # Trading room + community reminders
+│   ├── content_drip.py            # Scheduled content delivery sequences
+│   ├── churn_alerts.py            # Cancellation / failed payment handling
+│   ├── tier_sync.py               # Tier change → Discord role update
+│   └── metrics.py                 # Weekly digest / reporting
+│
+├── models/
+│   ├── __init__.py
+│   └── events.py                  # Pydantic models for Whop webhook payloads
+│
+├── utils/
+│   ├── __init__.py
+│   ├── logger.py                  # Structured logging (JSON for Railway)
+│   └── helpers.py                 # Shared utilities
+│
+├── tests/
+│   ├── __init__.py
+│   ├── test_discord_poster.py
+│   ├── test_whop_handler.py
+│   ├── test_reminders.py
+│   └── conftest.py                # Shared fixtures
+│
+└── main.py                        # Entry point: starts FastAPI + scheduler
+```
+
+================================================================================
+
+# DEPENDENCIES
+
+## requirements.txt
+
+```
+# Web framework
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+
+# Scheduling
+apscheduler>=3.10.4
+
+# HTTP client
+httpx>=0.27.0
+
+# Configuration
+pyyaml>=6.0.1
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+
+# Logging
+structlog>=24.1.0
+
+# Environment
+python-dotenv>=1.0.0
+
+# Testing
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+```
+
+## Procfile (Railway)
+
+```
+web: uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}
+```
+
+================================================================================
+
+# ENVIRONMENT VARIABLES
+
+All secrets live in environment variables (Railway dashboard or .env locally).
+NEVER commit secrets to the repo.
+
+## .env.example
+
+```bash
+# ── Discord ──
+DISCORD_WEBHOOK_ANNOUNCEMENTS=https://discord.com/api/webhooks/...
+DISCORD_WEBHOOK_TRADING_ROOM=https://discord.com/api/webhooks/...
+DISCORD_WEBHOOK_GENERAL=https://discord.com/api/webhooks/...
+DISCORD_WEBHOOK_WELCOME=https://discord.com/api/webhooks/...
+# Optional: Bot token for role assignment (not for posting)
+DISCORD_BOT_TOKEN=
+
+# ── Whop ──
+WHOP_API_KEY=
+WHOP_WEBHOOK_SECRET=
+
+# ── App ──
+APP_ENV=development          # development | production
+PORT=8080
+TIMEZONE=US/Eastern
+LOG_LEVEL=INFO
+
+# ── Manual Trigger Auth ──
+MANUAL_TRIGGER_SECRET=       # Bearer token for /webhooks/manual
+```
+
+================================================================================
+
+# MODULE SPECIFICATIONS
+
+## BUILD ORDER (follow this sequence)
+
+```
+Sprint 1: Foundation
+  1. main.py + config_loader.py + logger.py
+  2. discord_poster.py
+  3. scheduler.py
+  4. reminders.py
+  → RESULT: Trading Room reminders posting to Discord on schedule
+
+Sprint 2: Webhook Listener
+  5. webhooks/router.py + auth.py
+  6. models/events.py
+  7. webhooks/whop_handler.py
+  8. onboarding.py
+  → RESULT: New Whop members get welcome messages in Discord
+
+Sprint 3: Lifecycle Automation
+  9. churn_alerts.py
+  10. tier_sync.py
+  11. content_drip.py
+  → RESULT: Full member lifecycle automation
+
+Sprint 4: Reporting & Polish
+  12. metrics.py
+  13. tests/
+  14. Documentation cleanup
+  → RESULT: Production-ready system with weekly digests
+```
+
+--------------------------------------------------------------------------------
+
+## 1. main.py — Entry Point
+
+```python
+"""
+Entry point for GH_CommunityManager.
+Starts FastAPI server with APScheduler running in background.
+"""
+```
+
+**Responsibilities:**
+- Create FastAPI app instance
+- Import and include webhook routers
+- Initialize APScheduler on startup event
+- Load all scheduled jobs from config
+- Graceful shutdown of scheduler on app shutdown
+- Health check endpoint at GET /health
+
+**Key Implementation Notes:**
+- Use FastAPI lifespan context manager for startup/shutdown
+- Scheduler must use AsyncIOScheduler (compatible with FastAPI's event loop)
+  OR BackgroundScheduler on a separate thread
+- Log startup confirmation with number of loaded jobs
+
+**Skeleton:**
+```python
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from core.scheduler import init_scheduler, shutdown_scheduler
+from core.config_loader import load_config
+from webhooks.router import webhook_router
+from utils.logger import setup_logging
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    setup_logging()
+    config = load_config()
+    scheduler = init_scheduler(config)
+    scheduler.start()
+    yield
+    shutdown_scheduler(scheduler)
+
+app = FastAPI(title="GH Community Manager", lifespan=lifespan)
+app.include_router(webhook_router, prefix="/webhooks")
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "service": "gh-community-manager"}
+```
+
+--------------------------------------------------------------------------------
+
+## 2. core/config_loader.py — Configuration
+
+```python
+"""
+Loads YAML config files and resolves environment variable references.
+Supports ${ENV_VAR} syntax in YAML values.
+"""
+```
+
+**Responsibilities:**
+- Load all YAML files from config/ directory
+- Resolve ${ENV_VAR} references to actual environment variable values
+- Validate required config keys exist
+- Return typed config objects (Pydantic models preferred)
+
+**Config Resolution Example:**
+```yaml
+# In channels.yaml
+trading_room:
+  webhook_url: ${DISCORD_WEBHOOK_TRADING_ROOM}
+  channel_name: "trading-room"
+```
+
+Resolves `${DISCORD_WEBHOOK_TRADING_ROOM}` from environment at load time.
+
+--------------------------------------------------------------------------------
+
+## 3. core/discord_poster.py — Discord Webhook Engine
+
+```python
+"""
+Posts messages, embeds, and files to Discord via webhooks.
+Each post uses a configurable persona (display name + avatar).
+"""
+```
+
+**Responsibilities:**
+- Send text messages via Discord webhook
+- Send rich embeds (for announcements, alerts)
+- Upload files (videos, images) up to 25MB
+- Set display name and avatar_url per message (persona system)
+- Handle rate limiting (Discord: 30 requests/60s per webhook)
+- Retry on 429 (rate limit) with Retry-After header
+
+**Core Interface:**
+```python
+class DiscordPoster:
+    def __init__(self, personas: dict):
+        """
+        personas: dict loaded from personas.yaml
+        Example: {"cody": {"name": "Cody Silva", "avatar_url": "https://..."}}
+        """
+
+    async def send_message(
+        self,
+        webhook_url: str,
+        content: str,
+        persona: str = "cody",
+        embed: dict | None = None,
+        file_path: str | None = None,
+        file_name: str | None = None,
+    ) -> bool:
+        """
+        Posts to Discord webhook with persona identity.
+        Returns True on success, False on failure.
+        """
+
+    async def send_embed(
+        self,
+        webhook_url: str,
+        title: str,
+        description: str,
+        color: int = 0x2F3136,  # Dark theme accent
+        persona: str = "cody",
+        fields: list[dict] | None = None,
+        thumbnail_url: str | None = None,
+    ) -> bool:
+        """Sends a rich embed message."""
+```
+
+**Discord Webhook Payload Reference:**
+```python
+# Text message with persona
+payload = {
+    "content": "Good morning! Trading Room opens in 15 minutes.",
+    "username": "Cody Silva",          # Overrides webhook default
+    "avatar_url": "https://...",       # Overrides webhook default
+}
+
+# With embed
+payload = {
+    "username": "Cody Silva",
+    "avatar_url": "https://...",
+    "embeds": [{
+        "title": "📊 Pre-Market Levels",
+        "description": "ES primary zone: 5892-5901",
+        "color": 0x2F3136,
+        "fields": [
+            {"name": "Direction", "value": "BULL", "inline": True},
+            {"name": "Primary", "value": "5892-5901", "inline": True},
+        ],
+        "footer": {"text": "Growth Hub Trading Education"}
+    }]
+}
+
+# With file upload (multipart/form-data)
+# Use aiohttp or httpx multipart for file uploads
+```
+
+**Rate Limiting:**
+- Discord allows 30 messages per 60 seconds per webhook
+- On 429 response, read `Retry-After` header and wait
+- Implement exponential backoff: 1s, 2s, 4s, max 3 retries
+
+--------------------------------------------------------------------------------
+
+## 4. core/scheduler.py — Job Scheduling
+
+```python
+"""
+APScheduler configuration and job management.
+Loads scheduled jobs from config/schedules.yaml.
+"""
+```
+
+**Responsibilities:**
+- Initialize APScheduler with US/Eastern timezone
+- Parse schedules.yaml and register cron/interval jobs
+- Each job calls the appropriate automation function
+- Support enable/disable per job via config
+- Log job execution start and completion
+
+**schedules.yaml Format:**
+```yaml
+timezone: "US/Eastern"
+
+jobs:
+  # ── Trading Room Reminders ──
+  trading_room_megan_reminder:
+    enabled: true
+    type: cron
+    day_of_week: "mon,wed"
+    hour: 6
+    minute: 15
+    automation: reminders.trading_room_open
+    params:
+      persona: "cody"
+      channel: "trading_room"
+      message: "🔔 Trading Room opens in 15 minutes! Megan is leading today's session."
+
+  trading_room_cody_reminder:
+    enabled: true
+    type: cron
+    day_of_week: "tue,thu"
+    hour: 6
+    minute: 15
+    automation: reminders.trading_room_open
+    params:
+      persona: "cody"
+      channel: "trading_room"
+      message: "🔔 Trading Room opens in 15 minutes! Cody is leading today's session."
+
+  trading_room_friday:
+    enabled: true
+    type: cron
+    day_of_week: "fri"
+    hour: 6
+    minute: 15
+    automation: reminders.trading_room_open
+    params:
+      persona: "cody"
+      channel: "trading_room"
+      message: "🔔 Friday session starting in 15 minutes! Let's close the week strong."
+
+  # ── Community Announcements ──
+  weekly_recap:
+    enabled: true
+    type: cron
+    day_of_week: "sun"
+    hour: 20
+    minute: 0
+    automation: reminders.weekly_announcement
+    params:
+      persona: "cody"
+      channel: "announcements"
+
+  # ── Content Drops ──
+  sunday_video_drop:
+    enabled: false  # Enable when video pipeline is ready
+    type: cron
+    day_of_week: "sun"
+    hour: 18
+    minute: 0
+    automation: content_drip.scheduled_video
+    params:
+      persona: "cody"
+      channel: "education"
+```
+
+**Implementation Notes:**
+- Use `apscheduler.schedulers.background.BackgroundScheduler` with
+  `apscheduler.triggers.cron.CronTrigger`
+- The `automation` field maps to a Python function path that the scheduler
+  calls. Use importlib or a registry dict to resolve.
+- Each job function receives the `params` dict as kwargs.
+
+--------------------------------------------------------------------------------
+
+## 5. webhooks/router.py — FastAPI Webhook Routes
+
+```python
+"""
+FastAPI router for incoming webhooks from Whop and manual triggers.
+"""
+```
+
+**Routes:**
+```python
+POST /webhooks/whop      → Receives Whop events (signature verified)
+POST /webhooks/manual    → Manual trigger for testing (Bearer auth)
+```
+
+**Whop Webhook Verification:**
+Whop signs webhooks with HMAC-SHA256 using your webhook secret.
+```python
+import hmac
+import hashlib
+
+def verify_whop_signature(payload: bytes, signature: str, secret: str) -> bool:
+    expected = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+```
+
+The signature is sent in the `whop-signature` header (verify exact header
+name against current Whop API docs at build time).
+
+--------------------------------------------------------------------------------
+
+## 6. models/events.py — Webhook Payload Models
+
+```python
+"""
+Pydantic models for Whop webhook event payloads.
+Reference: https://dev.whop.com/api-reference/v5/webhooks
+"""
+```
+
+**Key Models:**
+```python
+from pydantic import BaseModel
+from typing import Optional
+from datetime import datetime
+
+class WhopMembership(BaseModel):
+    id: str
+    plan_id: str
+    user_id: str
+    status: str                        # "active", "canceled", "expired", etc.
+    email: Optional[str] = None
+    discord_id: Optional[str] = None   # If Whop collects Discord ID
+    created_at: Optional[datetime] = None
+
+class WhopWebhookEvent(BaseModel):
+    event: str                         # "membership.went_valid", etc.
+    data: dict                         # Raw payload (parse per event type)
+```
+
+**IMPORTANT:** Whop's API evolves. At build time, fetch the latest webhook
+event reference from https://dev.whop.com and verify field names. The models
+above are structural guides, not guaranteed schemas.
+
+--------------------------------------------------------------------------------
+
+## 7. automations/onboarding.py — New Member Welcome
+
+```python
+"""
+Triggered when Whop fires 'membership.went_valid'.
+Posts personalized welcome to Discord and optionally assigns role.
+"""
+```
+
+**Flow:**
+1. Receive membership data from whop_handler
+2. Determine tier from plan_id (lookup in tiers.yaml)
+3. Post welcome message to #welcome channel via webhook
+4. If Discord bot token is configured, assign tier role
+5. Log the onboarding event
+
+**Welcome Message Template (from config, not hardcoded):**
+```yaml
+# In a future messages.yaml or inline in tiers.yaml
+welcome_messages:
+  observer:
+    message: |
+      Welcome to Growth Hub! 👋
+
+      You're now part of a community of serious traders building real skills.
+      Here's how to get started:
+
+      📚 Check out #getting-started for orientation
+      💬 Introduce yourself in #general
+      📊 Join us in the Trading Room (schedule pinned in #announcements)
+
+      Remember: this is a marathon, not a sprint. Welcome aboard.
+```
+
+--------------------------------------------------------------------------------
+
+## 8. automations/reminders.py — Scheduled Reminders
+
+```python
+"""
+Trading Room reminders and community announcements.
+Called by APScheduler based on schedules.yaml.
+"""
+```
+
+**Functions:**
+```python
+async def trading_room_open(poster, config, persona, channel, message):
+    """Posts a Trading Room reminder to the specified channel."""
+
+async def weekly_announcement(poster, config, persona, channel):
+    """Posts the weekly recap/announcement (content TBD or from config)."""
+
+async def custom_reminder(poster, config, persona, channel, message):
+    """Generic reminder for ad-hoc scheduled messages."""
+```
+
+**Implementation Notes:**
+- Each function receives the DiscordPoster instance and resolved config
+- Messages come from the schedules.yaml params (config-driven)
+- Functions should be thin wrappers around discord_poster.send_message
+
+--------------------------------------------------------------------------------
+
+## 9. automations/churn_alerts.py — Cancellation Handling
+
+```python
+"""
+Triggered on membership.went_invalid or payment failures.
+Notifies team and optionally sends retention message.
+"""
+```
+
+**Flow:**
+1. Receive cancellation/failure event
+2. Post alert to a private #team-alerts channel (visible only to Cody & Megan)
+3. Include member info: email, tier, how long they were subscribed
+4. Optionally trigger a retention DM sequence (Phase 2 feature)
+
+--------------------------------------------------------------------------------
+
+## 10. automations/tier_sync.py — Role Management
+
+```python
+"""
+When a member upgrades/downgrades on Whop, update their Discord role.
+Requires DISCORD_BOT_TOKEN to use Discord's role management API.
+"""
+```
+
+**Flow:**
+1. Receive membership.updated event with new plan_id
+2. Look up old role and new role from tiers.yaml
+3. Use Discord Bot API to remove old role, add new role
+4. Post a congratulations message if upgrade
+
+**tiers.yaml:**
+```yaml
+tiers:
+  observer:
+    whop_plan_id: "plan_xxxx"
+    discord_role_id: "1234567890"
+    name: "Observer"
+    price: "$29.99/yr"
+
+  seeker:
+    whop_plan_id: "plan_yyyy"
+    discord_role_id: "1234567891"
+    name: "Seeker"
+    price: "$260/yr"
+
+  scholar:
+    whop_plan_id: "plan_zzzz"
+    discord_role_id: "1234567892"
+    name: "Scholar"
+    price: "$499/yr"
+
+  master:
+    whop_plan_id: "plan_wwww"
+    discord_role_id: "1234567893"
+    name: "Master"
+    price: "$7,499/yr"
+```
+
+**NOTE:** Discord role assignment requires a Bot (not webhook). The bot
+only needs the "Manage Roles" permission. It does NOT post messages —
+that's handled by webhooks. Bot token is optional; without it, tier_sync
+logs the needed change and you do it manually.
+
+--------------------------------------------------------------------------------
+
+## 11. automations/content_drip.py — Scheduled Content Delivery
+
+```python
+"""
+Delivers content on a schedule — video drops, curriculum releases,
+and drip sequences for new members.
+"""
+```
+
+**Two Modes:**
+
+**A) Scheduled Drops (cron-based):**
+- Upload a video or post a resource link at a specific time
+- Defined in schedules.yaml
+- For videos >25MB, post a YouTube/Google Drive link with embed
+
+**B) Drip Sequences (member-triggered):**
+- When a new Seeker signs up, start a sequence:
+  Day 1: Welcome + orientation
+  Day 3: First lesson link
+  Day 7: Check-in message
+  Day 14: "How's it going?" with feedback prompt
+- This requires tracking state per member. For MVP, use a simple JSON
+  file or SQLite on Railway's ephemeral storage. For production,
+  consider Railway's persistent volume or an external store (Supabase).
+
+**Phase 1:** Build scheduled drops only (cron-based).
+**Phase 2:** Add member-triggered drip sequences.
+
+--------------------------------------------------------------------------------
+
+## 12. automations/metrics.py — Reporting
+
+```python
+"""
+Pulls membership data from Whop API and generates weekly digest.
+Posts summary to #team-alerts channel.
+"""
+```
+
+**Weekly Digest Includes:**
+- Total active members by tier
+- New members this week
+- Churned members this week
+- Net growth
+- Revenue estimate (members × tier price)
+
+**Implementation:**
+- Scheduled weekly (Sunday evening before weekly_announcement)
+- Calls Whop API to pull current membership data
+- Formats as Discord embed
+- Posts to private team channel
+
+================================================================================
+
+# CONFIGURATION FILES REFERENCE
+
+## config/personas.yaml
+
+```yaml
+cody:
+  display_name: "Cody Silva"
+  avatar_url: "https://..."  # Direct URL to Cody's profile image
+
+megan:
+  display_name: "Megan Marlow"
+  avatar_url: "https://..."  # Direct URL to Megan's profile image
+
+growth_hub:
+  display_name: "Growth Hub"
+  avatar_url: "https://..."  # Growth Hub logo
+```
+
+## config/channels.yaml
+
+```yaml
+channels:
+  trading_room:
+    webhook_url: ${DISCORD_WEBHOOK_TRADING_ROOM}
+    description: "Live trading session channel"
+
+  announcements:
+    webhook_url: ${DISCORD_WEBHOOK_ANNOUNCEMENTS}
+    description: "Community announcements"
+
+  welcome:
+    webhook_url: ${DISCORD_WEBHOOK_WELCOME}
+    description: "New member welcomes"
+
+  general:
+    webhook_url: ${DISCORD_WEBHOOK_GENERAL}
+    description: "General discussion"
+
+  team_alerts:
+    webhook_url: ${DISCORD_WEBHOOK_TEAM_ALERTS}
+    description: "Private team notifications (churn, metrics)"
+
+  education:
+    webhook_url: ${DISCORD_WEBHOOK_EDUCATION}
+    description: "Curriculum and educational content drops"
+```
+
+================================================================================
+
+# DEPLOYMENT
+
+## Railway Setup
+
+1. Connect Railway to the GitHub repo: XIIITrading/GH_CommunityManager
+2. Railway auto-detects Python, installs requirements.txt, runs Procfile
+3. Set all environment variables in Railway dashboard (Settings > Variables)
+4. Railway provides a public HTTPS URL (e.g., gh-community-manager.up.railway.app)
+5. Copy that URL + /webhooks/whop into Whop's webhook configuration
+6. Done — auto-deploys on every push to main
+
+## Railway Configuration
+
+```toml
+# railway.toml (optional, for custom build settings)
+[build]
+builder = "NIXPACKS"
+
+[deploy]
+startCommand = "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}"
+healthcheckPath = "/health"
+healthcheckTimeout = 10
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3
+```
+
+## Pre-Deployment Checklist
+
+- [ ] All secrets in Railway environment variables (not in code)
+- [ ] .env.example updated with all required vars
+- [ ] .gitignore includes .env, __pycache__, *.pyc
+- [ ] Health endpoint returns 200
+- [ ] Whop webhook signature verification working
+- [ ] At least one Discord webhook URL configured and tested
+- [ ] Scheduler timezone set to US/Eastern
+
+================================================================================
+
+# TESTING STRATEGY
+
+## Local Development
+
+```bash
+# Clone and setup
+git clone https://github.com/XIIITrading/GH_CommunityManager.git
+cd GH_CommunityManager
+python -m venv venv
+venv\Scripts\activate          # Windows
+pip install -r requirements.txt
+
+# Copy env template and fill in values
+copy .env.example .env         # Windows
+
+# Run locally
+uvicorn main:app --reload --port 8080
+```
+
+## Testing Webhooks Locally
+
+Use ngrok to expose local server for Whop webhook testing:
+```bash
+ngrok http 8080
+# Copy the ngrok HTTPS URL into Whop webhook settings temporarily
+```
+
+## Manual Trigger Endpoint
+
+POST /webhooks/manual allows testing automations without waiting for
+real Whop events:
+
+```bash
+curl -X POST http://localhost:8080/webhooks/manual \
+  -H "Authorization: Bearer ${MANUAL_TRIGGER_SECRET}" \
+  -H "Content-Type: application/json" \
+  -d '{"automation": "onboarding", "params": {"tier": "seeker", "email": "test@example.com"}}'
+```
+
+## Unit Tests
+
+```bash
+pytest tests/ -v
+```
+
+Focus test coverage on:
+- Discord webhook payload construction (persona injection)
+- Whop signature verification (valid + invalid)
+- Config loading with env var resolution
+- Schedule parsing from YAML
+- Tier lookup from plan_id
+
+================================================================================
+
+# SECURITY CONSIDERATIONS
+
+1. **No secrets in code** — All API keys, tokens, webhook URLs in env vars
+2. **Whop signature verification** — Every inbound webhook verified via HMAC
+3. **Manual endpoint auth** — Bearer token required for /webhooks/manual
+4. **Minimal bot permissions** — Discord bot (if used) only gets Manage Roles
+5. **No user data storage** — Process events in real-time, don't store PII
+   (exception: drip sequence state in Phase 2, which stores member ID + step)
+6. **HTTPS only** — Railway provides SSL automatically
+7. **.gitignore** — .env, __pycache__, *.pyc, .venv/, node_modules/
+
+================================================================================
+
+# FUTURE EXPANSION HOOKS
+
+These are NOT in scope for the initial build but the architecture
+supports them:
+
+- **Notion sync** — Push weekly metrics to a Growth Hub Notion database
+  via Notion API (separate from the NorthStar Epoch workspace)
+- **Instagram/X cross-posting** — Add social media posting modules
+  alongside Discord (different webhook/API patterns, same scheduler)
+- **AI-powered responses** — Use Anthropic API to generate contextual
+  welcome messages or answer FAQs in Discord
+- **Student progress tracking** — Track curriculum completion per member
+  and trigger milestone celebrations
+- **Automated market analysis posts** — Pull from pre-market analysis
+  workflow and post formatted levels to Discord
+
+================================================================================
+
+# QUICK REFERENCE: API ENDPOINTS
+
+## Discord Webhook API
+- **Docs:** https://discord.com/developers/docs/resources/webhook
+- **POST:** `https://discord.com/api/webhooks/{webhook_id}/{webhook_token}`
+- **Rate limit:** 30 requests/60 seconds per webhook
+- **File limit:** 25MB (50MB with Nitro)
+- **Key fields:** content, username, avatar_url, embeds, file
+
+## Whop API
+- **Docs:** https://dev.whop.com/api-reference/v5
+- **Base URL:** https://api.whop.com/api/v5
+- **Auth:** Bearer token in Authorization header
+- **Key endpoints:**
+  - GET /memberships — List memberships
+  - GET /memberships/{id} — Get specific membership
+  - GET /plans — List plans
+- **Webhooks:** Events sent to your configured URL with HMAC signature
+
+## Discord Bot API (for role management only)
+- **Docs:** https://discord.com/developers/docs/resources/guild
+- **PUT:** `/guilds/{guild_id}/members/{user_id}/roles/{role_id}` — Add role
+- **DELETE:** `/guilds/{guild_id}/members/{user_id}/roles/{role_id}` — Remove role
+- **Requires:** Bot token with Manage Roles permission
+
+================================================================================
+
+# SPRINT 1 ACCEPTANCE CRITERIA
+
+When Sprint 1 is complete, the following should work:
+
+1. `python main.py` starts FastAPI server + scheduler without errors
+2. GET /health returns {"status": "ok"}
+3. Scheduler loads jobs from schedules.yaml
+4. At the configured cron time, a Trading Room reminder posts to Discord
+   with Cody's name and avatar (no BOT tag)
+5. Config changes in YAML files take effect on restart (no code changes)
+6. All secrets read from environment variables
+7. Structured JSON logs output to stdout (Railway captures these)
+
+This is the minimum viable deployment. Everything after this is additive.
+
+================================================================================
+                         END OF SPECIFICATION
+================================================================================

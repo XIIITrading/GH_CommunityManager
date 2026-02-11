@@ -1,0 +1,51 @@
+# Fallback schedules — used when Notion sync is disabled.
+# When Notion is enabled, these serve as backup jobs only.
+timezone: "US/Eastern"
+
+jobs:
+  trading_room_megan_reminder:
+    enabled: true
+    type: cron
+    day_of_week: "mon,wed"
+    hour: 6
+    minute: 15
+    automation: "reminders.trading_room_open"
+    params:
+      persona: "cody"
+      channel: "trading_room"
+      message: "Trading Room opens in 15 minutes! Megan is leading today's session."
+
+  trading_room_cody_reminder:
+    enabled: true
+    type: cron
+    day_of_week: "tue,thu"
+    hour: 6
+    minute: 15
+    automation: "reminders.trading_room_open"
+    params:
+      persona: "cody"
+      channel: "trading_room"
+      message: "Trading Room opens in 15 minutes! Cody is leading today's session."
+
+  trading_room_friday:
+    enabled: true
+    type: cron
+    day_of_week: "fri"
+    hour: 6
+    minute: 15
+    automation: "reminders.trading_room_open"
+    params:
+      persona: "cody"
+      channel: "trading_room"
+      message: "Friday session starting in 15 minutes! Let's close the week strong."
+
+  weekly_recap:
+    enabled: true
+    type: cron
+    day_of_week: "sun"
+    hour: 20
+    minute: 0
+    automation: "reminders.weekly_announcement"
+    params:
+      persona: "cody"
+      channel: "announcements"
